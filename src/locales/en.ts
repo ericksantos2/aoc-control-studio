@@ -89,6 +89,18 @@ const en: LocaleResource = {
     resetConfirm: "Are you absolutely sure?",
     cancel: "Cancel",
     resetYes: "Yes, Clear Everything",
+    syncTitle: "Synced Config File",
+    syncDescription:
+      "Optional: choose a synced folder (e.g., Google Drive, Dropbox, or Syncthing). The app will create/use aoc-config.json inside it and always keep local storage synced as a fallback.",
+    syncPlaceholder: "~/GoogleDrive/aoc-config.json or G:\\My Drive\\aoc-config.json",
+    syncPickFolder: "Choose folder...",
+    syncWillCreate: "Will create/use: {{path}}",
+    syncSaveButton: "Save & Sync",
+    syncResetButton: "Use default",
+    syncSavedLoaded: "Synced! Settings loaded from: {{path}}",
+    syncSavedCreated: "File created and synced at: {{path}}",
+    syncResetDone: "Using default local storage only.",
+    syncError: "Failed to access the sync config file.",
     resetLink: "Clear data and restore defaults",
   },
   storage: {

@@ -21,8 +21,8 @@ pnpm build
 
 build_portable() {
     echo ">>> [2/3] Compilando binário portátil..."
-    cargo build --release --manifest-path src-tauri/Cargo.toml --bin app
-    install -m755 "$CARGO_TARGET_DIR/release/app" "$ROOT_DIR/AOC-Control-Studio"
+    cargo build --release --manifest-path src-tauri/Cargo.toml --bin aoc-control-studio
+    install -m755 "$CARGO_TARGET_DIR/release/aoc-control-studio" "$ROOT_DIR/AOC-Control-Studio"
     tar -C "$ROOT_DIR" -czf "$DIST_DIR/AOC-Control-Studio-Linux-x86_64.tar.gz" AOC-Control-Studio
     echo " [OK] Binário: ./AOC-Control-Studio  |  Pacote: $DIST_DIR/AOC-Control-Studio-Linux-x86_64.tar.gz"
 }

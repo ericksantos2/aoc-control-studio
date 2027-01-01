@@ -1,4 +1,4 @@
-param (
+﻿param (
     [string]$Type = "all" # "portable", "nsis", "msi", "all"
 )
 
@@ -31,9 +31,9 @@ New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 
 if ($Type -eq "portable" -or $Type -eq "all") {
     Write-Host ">>> [2/3] Compilando binário portátil..." -ForegroundColor Cyan
-    cargo build --release --manifest-path $manifestPath --bin app
+    cargo build --release --manifest-path $manifestPath --bin aoc-control-studio
     
-    $binSource = "$env:TEMP\aoc_target\release\app.exe"
+    $binSource = "$env:TEMP\aoc_target\release\aoc-control-studio.exe"
     Copy-Item $binSource -Destination ".\AOC-Control-Studio.exe" -Force
     
     $portDir = "$distDir\AOC-Control-Studio-Portable"

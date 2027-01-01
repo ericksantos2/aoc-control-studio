@@ -22,6 +22,7 @@ import {
   Download,
   Upload,
   FolderArchive,
+  FolderSync,
   FileJson,
   RotateCcw,
 } from "lucide-react";
@@ -31,6 +32,9 @@ import {
   exportAllConfigurations,
   exportSingleProfile,
   handleFileImport,
+  getSyncConfigPath,
+  setSyncConfigPath,
+  syncWithExternalConfigFile,
   type Mode,
   type MonitorInfo,
 } from "@/lib/modes";
@@ -111,6 +115,8 @@ function Index() {
   const [showBackupDialog, setShowBackupDialog] = useState(false);
   const [showConfirmReset, setShowConfirmReset] = useState(false);
   const [selectedExportProfile, setSelectedExportProfile] = useState<string>("all");
+  const [syncPathInput, setSyncPathInput] = useState<string>(() => getSyncConfigPath());
+  const [syncBusy, setSyncBusy] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<{ text: string; isError?: boolean } | null>(null);
 
   useEffect(() => {
@@ -194,6 +200,57 @@ function Index() {
       text: t("home.resetDone"),
     });
     setTimeout(() => setFeedbackMsg(null), 5000);
+  };
+
+  const handlePickSyncFolder = async () => {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const folder = await invoke<string | null>("pick_config_folder");
+      if (!folder) return;
+      const sep = folder.includes("\\") ? "\\" : "/";
+      const trimmed = folder.replace(/[\\/]+$/, "");
+      setSyncPathInput(`${trimmed}${sep}aoc-config.json`);
+    } catch (err: unknown) {
+      const e = err as { message?: string };
+      setFeedbackMsg({ text: e?.message || t("backup.syncError"), isError: true });
+      setTimeout(() => setFeedbackMsg(null), 6000);
+    }
+  };
+
+  const handleSaveSyncPath = async () => {
+    const cleaned = syncPathInput.trim();
+    if (!cleaned) {
+      setSyncConfigPath(null);
+      setFeedbackMsg({ text: t("backup.syncResetDone") });
+      setTimeout(() => setFeedbackMsg(null), 4000);
+      return;
+    }
+    setSyncBusy(true);
+    try {
+      const result = await syncWithExternalConfigFile(cleaned);
+      setSyncConfigPath(cleaned);
+      refreshModes();
+      setFeedbackMsg({
+        text:
+          result === "loaded"
+            ? t("backup.syncSavedLoaded", { path: cleaned })
+            : t("backup.syncSavedCreated", { path: cleaned }),
+      });
+      setTimeout(() => setFeedbackMsg(null), 5000);
+    } catch (err: unknown) {
+      const e = err as { message?: string };
+      setFeedbackMsg({ text: e?.message || t("backup.syncError"), isError: true });
+      setTimeout(() => setFeedbackMsg(null), 6000);
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const handleResetSyncPath = () => {
+    setSyncConfigPath(null);
+    setSyncPathInput("");
+    setFeedbackMsg({ text: t("backup.syncResetDone") });
+    setTimeout(() => setFeedbackMsg(null), 4000);
   };
 
   const defaultMode = modes.find((m) => m.id === defaultModeId);
@@ -538,6 +595,56 @@ function Index() {
                   <span>{t("backup.resetLink")}</span>
                 </button>
               )}
+            </div>
+
+            <div className="rounded-xl border border-border bg-secondary/40 p-3.5 space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                <FolderSync className="h-3.5 w-3.5 text-primary" />
+                <span>{t("backup.syncTitle")}</span>
+              </div>
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                {t("backup.syncDescription")}
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={syncPathInput}
+                  onChange={(e) => setSyncPathInput(e.target.value)}
+                  placeholder={t("backup.syncPlaceholder")}
+                  className="flex-1 min-w-0 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-ring font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handlePickSyncFolder}
+                  disabled={syncBusy}
+                  className="shrink-0 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40 cursor-pointer"
+                >
+                  {t("backup.syncPickFolder")}
+                </button>
+              </div>
+              {syncPathInput.trim() && (
+                <p className="text-[10px] text-muted-foreground font-mono truncate">
+                  {t("backup.syncWillCreate", { path: syncPathInput.trim() })}
+                </p>
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSaveSyncPath}
+                  disabled={syncBusy}
+                  className="flex-1 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  {t("backup.syncSaveButton")}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetSyncPath}
+                  disabled={syncBusy || !syncPathInput}
+                  className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40 cursor-pointer"
+                >
+                  {t("backup.syncResetButton")}
+                </button>
+              </div>
             </div>
           </div>
         </DialogContent>

@@ -1,6 +1,6 @@
 {
   "name": "aoc-control-studio",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "sideEffects": false,
   "type": "module",
@@ -14,7 +14,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "tauri": "tauri",
-    "build:portable": "pnpm build && cargo build --release --manifest-path src-tauri/Cargo.toml --bin app",
+    "build:portable": "pnpm build && cargo build --release --manifest-path src-tauri/Cargo.toml --bin aoc-control-studio",
     "build:nsis": "pnpm build && tauri build --bundles nsis",
     "build:msi": "pnpm build && tauri build --bundles msi"
   },

@@ -90,6 +90,18 @@ const ptBR = {
     resetConfirm: "Tem certeza absoluta?",
     cancel: "Cancelar",
     resetYes: "Sim, Limpar Tudo",
+    syncTitle: "Arquivo de Configuração Sincronizado",
+    syncDescription:
+      "Opcional: escolha uma pasta sincronizada (ex.: Google Drive, Dropbox ou Syncthing). O app criará/usará o arquivo aoc-config.json nessa pasta e manterá o armazenamento local sempre sincronizado como fallback.",
+    syncPlaceholder: "~/GoogleDrive/aoc-config.json ou G:\\Meu Drive\\aoc-config.json",
+    syncPickFolder: "Selecionar pasta...",
+    syncWillCreate: "Será criado/usado: {{path}}",
+    syncSaveButton: "Salvar e Sincronizar",
+    syncResetButton: "Usar padrão",
+    syncSavedLoaded: "Sincronizado! Configurações carregadas de: {{path}}",
+    syncSavedCreated: "Arquivo criado e sincronizado em: {{path}}",
+    syncResetDone: "Usando apenas o armazenamento local padrão.",
+    syncError: "Erro ao acessar o arquivo de sincronização.",
     resetLink: "Limpar dados e restaurar padrões",
   },
   storage: {

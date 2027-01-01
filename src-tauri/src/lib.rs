@@ -883,6 +883,108 @@ fn set_tray_labels(app: tauri::AppHandle, show: String, quit: String) -> Result<
     tray.set_menu(Some(menu)).map_err(|e| e.to_string())
 }
 
+fn expand_config_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Caminho vazio.".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .ok_or_else(|| "Não foi possível resolver a pasta do usuário.".to_string())?;
+        return Ok(std::path::PathBuf::from(home).join(rest));
+    }
+    Ok(std::path::PathBuf::from(trimmed))
+}
+
+/// Abre o seletor nativo de pasta e retorna o caminho escolhido (ou `Ok(None)` se cancelado).
+#[tauri::command]
+fn pick_config_folder() -> Result<Option<String>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(output) = std::process::Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=Selecionar pasta para aoc-config.json"])
+            .output()
+        {
+            if output.status.success() {
+                let p = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                return Ok((!p.is_empty()).then_some(p));
+            }
+            return Ok(None);
+        }
+        if let Ok(output) = std::process::Command::new("kdialog")
+            .args(["--getexistingdirectory", "."])
+            .output()
+        {
+            if output.status.success() {
+                let p = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                return Ok((!p.is_empty()).then_some(p));
+            }
+            return Ok(None);
+        }
+        Err("Nenhum seletor de pasta encontrado (instale zenity ou kdialog) — digite o caminho manualmente.".to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = 'Selecionar pasta para aoc-config.json'
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $dlg.SelectedPath
+}
+"#;
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .map_err(|e| format!("Falha ao abrir seletor de pasta: {}", e))?;
+        if output.status.success() {
+            let p = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return Ok((!p.is_empty()).then_some(p));
+        }
+        Ok(None)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Err("Seletor de pasta não suportado nesta plataforma.".to_string())
+    }
+}
+
+/// Lê um arquivo JSON de configuração externo (ex.: pasta sincronizada do Google Drive).
+/// Retorna `Ok(None)` se o arquivo ainda não existir.
+#[tauri::command]
+fn read_config_file(path: String) -> Result<Option<String>, String> {
+    let resolved = expand_config_path(&path)?;
+    if !resolved.exists() {
+        return Ok(None);
+    }
+    std::fs::read_to_string(&resolved)
+        .map(Some)
+        .map_err(|e| format!("Falha ao ler arquivo de configuração: {}", e))
+}
+
+/// Grava atomicamente um arquivo JSON de configuração externo (.tmp + rename).
+#[tauri::command]
+fn write_config_file(path: String, content: String) -> Result<(), String> {
+    let resolved = expand_config_path(&path)?;
+    if let Some(parent) = resolved.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Falha ao criar pasta: {}", e))?;
+        }
+    }
+    let tmp = resolved.with_extension("json.tmp");
+    std::fs::write(&tmp, content.as_bytes())
+        .map_err(|e| format!("Falha ao gravar arquivo temporário: {}", e))?;
+    std::fs::rename(&tmp, &resolved).or_else(|_| {
+        std::fs::write(&resolved, content.as_bytes())
+            .map_err(|e| format!("Falha ao gravar arquivo de configuração: {}", e))
+            .map(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
+    })
+}
+
 #[tauri::command]
 fn update_auto_profile_config(
     config: AutoProfileConfig,
@@ -1806,7 +1908,10 @@ pub fn run() {
             toggle_maximize_window,
             close_window,
             is_window_maximized,
-            set_tray_labels
+            set_tray_labels,
+            read_config_file,
+            write_config_file,
+            pick_config_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

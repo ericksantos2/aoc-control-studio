@@ -352,6 +352,101 @@ export async function fetchRunningApps(): Promise<RunningAppInfo[]> {
   }
 }
 
+const SYNC_CONFIG_PATH_KEY = "aoc-monitor-sync-config-path";
+
+let syncWriteTimer: ReturnType<typeof setTimeout> | null = null;
+let suppressExternalWrite = false;
+
+export function getSyncConfigPath(): string {
+  const val = read<string>(SYNC_CONFIG_PATH_KEY, "");
+  return typeof val === "string" ? val.trim() : "";
+}
+
+export function setSyncConfigPath(path: string | null) {
+  const cleaned = (path ?? "").trim();
+  try {
+    if (cleaned) {
+      localStorage.setItem(SYNC_CONFIG_PATH_KEY, JSON.stringify(cleaned));
+    } else {
+      localStorage.removeItem(SYNC_CONFIG_PATH_KEY);
+    }
+  } catch {}
+}
+
+export function buildBackupData(): AocBackupData {
+  const builtinOverrides = read<Record<string, Settings>>(BUILTIN_OVERRIDES_KEY, {});
+  const userModes = getStoredUserModes();
+  const assignedExes = read<Record<string, string[]>>(ASSIGNED_EXES_KEY, DEFAULT_ASSIGNED_EXES);
+  const disabledAutoProfiles = read<Record<string, boolean>>(DISABLED_AUTO_PROFILES_KEY, {});
+  const defaultModeId = getDefaultModeId();
+  const autoProfileEnabled = getAutoProfileEnabled();
+  const custom = read<RawSettings | null>(CUSTOM_KEY, null);
+
+  return {
+    version: 1,
+    app: "AOC Control Studio",
+    exportedAt: new Date().toISOString(),
+    autoProfileEnabled,
+    defaultModeId,
+    builtinOverrides,
+    userModes,
+    assignedExes,
+    disabledAutoProfiles,
+    customSettings: custom ? normalizeSettings(custom) : defaultSettings,
+  };
+}
+
+export async function writeSyncConfigFile(pathOverride?: string): Promise<boolean> {
+  const path = (pathOverride ?? getSyncConfigPath()).trim();
+  if (!path) return false;
+  const content = JSON.stringify(buildBackupData(), null, 2);
+  await invoke("write_config_file", { path, content });
+  return true;
+}
+
+function scheduleSyncConfigWrite() {
+  if (suppressExternalWrite) return;
+  const path = getSyncConfigPath();
+  if (!path) return;
+  if (syncWriteTimer) clearTimeout(syncWriteTimer);
+  syncWriteTimer = setTimeout(() => {
+    syncWriteTimer = null;
+    writeSyncConfigFile(path).catch((err) => {
+      console.warn("[SyncConfig] Falha ao gravar arquivo sincronizado (mantendo fallback local):", err);
+    });
+  }, 250);
+}
+
+/**
+ * Lê o arquivo de configuração sincronizado (se existir) e atualiza o localStorage
+ * de fallback. Se ainda não existir, cria o arquivo com as configurações atuais.
+ */
+export async function syncWithExternalConfigFile(
+  pathOverride?: string
+): Promise<"loaded" | "created" | "skipped"> {
+  const path = (pathOverride ?? getSyncConfigPath()).trim();
+  if (!path) return "skipped";
+
+  const raw = await invoke<string | null>("read_config_file", { path });
+  if (raw === null) {
+    await writeSyncConfigFile(path);
+    return "created";
+  }
+
+  const parsed = JSON.parse(raw) as Partial<AocBackupData>;
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error(i18n.t("storage.emptyJson"));
+  }
+
+  suppressExternalWrite = true;
+  try {
+    importAllConfigurations(parsed);
+  } finally {
+    suppressExternalWrite = false;
+  }
+  return "loaded";
+}
+
 export async function syncAutoProfileConfig() {
   try {
     const enabled = getAutoProfileEnabled();
@@ -380,6 +475,7 @@ export async function syncAutoProfileConfig() {
         profiles,
       },
     });
+    scheduleSyncConfigWrite();
   } catch (err) {
     console.error("Falha ao sincronizar configuração automática:", err);
   }
@@ -445,6 +541,21 @@ export function useModes() {
     refreshModes();
     setActiveState(read(ACTIVE_KEY, "custom"));
     syncAutoProfileConfig();
+
+    if (getSyncConfigPath()) {
+      syncWithExternalConfigFile()
+        .then((res) => {
+          if (res === "loaded") {
+            refreshModes();
+            setDefaultModeIdState(getDefaultModeId());
+            setAutoProfileEnabledState(getAutoProfileEnabled());
+            setDisabledAutoProfiles(read<Record<string, boolean>>(DISABLED_AUTO_PROFILES_KEY, {}));
+          }
+        })
+        .catch((err) => {
+          console.warn("[SyncConfig] Usando fallback local:", err);
+        });
+    }
 
     let unlistenFn: (() => void) | undefined;
     listen<string>("auto-profile-changed", (event) => {
@@ -751,27 +862,7 @@ export async function exportSingleProfile(id: string): Promise<boolean> {
 }
 
 export async function exportAllConfigurations(): Promise<boolean> {
-  const builtinOverrides = read<Record<string, Settings>>(BUILTIN_OVERRIDES_KEY, {});
-  const userModes = getStoredUserModes();
-  const assignedExes = read<Record<string, string[]>>(ASSIGNED_EXES_KEY, DEFAULT_ASSIGNED_EXES);
-  const disabledAutoProfiles = read<Record<string, boolean>>(DISABLED_AUTO_PROFILES_KEY, {});
-  const defaultModeId = getDefaultModeId();
-  const autoProfileEnabled = getAutoProfileEnabled();
-  const custom = read<RawSettings | null>(CUSTOM_KEY, null);
-
-  const data: AocBackupData = {
-    version: 1,
-    app: "AOC Control Studio",
-    exportedAt: new Date().toISOString(),
-    autoProfileEnabled,
-    defaultModeId,
-    builtinOverrides,
-    userModes,
-    assignedExes,
-    disabledAutoProfiles,
-    customSettings: custom ? normalizeSettings(custom) : defaultSettings,
-  };
-
+  const data = buildBackupData();
   const dateStr = new Date().toISOString().split("T")[0];
   return await exportJsonFile(`aoc-control-studio-backup-${dateStr}.json`, data);
 }
