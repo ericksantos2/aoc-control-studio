@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm
+
+      - name: Install frontend dependencies and build
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm build
+
+      - name: Build Linux packages
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
+        run: |
+          mkdir -p Distribuicao
+          cargo build --release --manifest-path src-tauri/Cargo.toml --bin app
+          install -m755 "$CARGO_TARGET_DIR/release/app" ./AOC-Control-Studio
+          tar -czf Distribuicao/AOC-Control-Studio-Linux-x86_64.tar.gz AOC-Control-Studio
+
+          pnpm tauri build --bundles deb
+          find "$CARGO_TARGET_DIR/release/bundle/deb" -maxdepth 1 -name '*.deb' -exec cp -f {} Distribuicao/ \;
+
+          pnpm tauri build --bundles appimage
+          find "$CARGO_TARGET_DIR/release/bundle/appimage" -maxdepth 1 -name '*.AppImage' -exec cp -f {} Distribuicao/ \;
+
+          pnpm tauri build --bundles rpm
+          find "$CARGO_TARGET_DIR/release/bundle/rpm" -maxdepth 1 -name '*.rpm' -exec cp -f {} Distribuicao/ \;
+
+          ls -lh Distribuicao
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: Distribuicao/*
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies and build
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm build
+
+      - name: Build Windows packages
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path Distribuicao -Force | Out-Null
+
+          cargo build --release --manifest-path src-tauri/Cargo.toml --bin app
+          $portDir = "Distribuicao/AOC-Control-Studio-Portable"
+          New-Item -ItemType Directory -Path $portDir -Force | Out-Null
+          Copy-Item "$env:CARGO_TARGET_DIR/release/app.exe" "$portDir/AOC-Control-Studio.exe" -Force
+          Copy-Item "WebView2Loader.dll" "$portDir/WebView2Loader.dll" -Force
+          Compress-Archive -Path "$portDir/*" -DestinationPath "Distribuicao/AOC-Control-Studio-Portable.zip" -Force
+          Remove-Item -Recurse -Force $portDir
+
+          pnpm tauri build --bundles nsis
+          $nsis = Get-ChildItem "$env:CARGO_TARGET_DIR/release/bundle/nsis/*.exe" | Select-Object -First 1
+          Copy-Item $nsis.FullName "Distribuicao/AOC-Control-Studio-Setup.exe" -Force
+
+          pnpm tauri build --bundles msi
+          $msi = Get-ChildItem "$env:CARGO_TARGET_DIR/release/bundle/msi/*.msi" | Select-Object -First 1
+          Copy-Item $msi.FullName "Distribuicao/AOC-Control-Studio.msi" -Force
+
+          Get-ChildItem Distribuicao
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: Distribuicao/*
+          if-no-files-found: error
+
+  release:
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

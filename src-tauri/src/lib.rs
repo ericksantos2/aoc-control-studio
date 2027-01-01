@@ -1045,13 +1045,15 @@ fn detect_current_exe(_config: Option<&AutoProfileConfig>) -> Option<String> {
     app_process::get_foreground_exe_name()
 }
 
-/// No Linux usa a janela X11/XWayland em foco (jogos Wine/Proton/Steam). Quando o
-/// foco está em uma janela Wayland nativa (sem API padrão de foco), verifica se
-/// algum executável vinculado está em execução; caso contrário, considera Desktop.
+/// No Linux usa primeiro o IPC do compositor (ex.: Wayfire) ou a janela
+/// X11/XWayland em foco. Só recorre à lista de processos em execução quando o
+/// compositor Wayland não fornece nenhuma API de foco.
 #[cfg(target_os = "linux")]
 fn detect_current_exe(config: Option<&AutoProfileConfig>) -> Option<String> {
-    if let Some(fg) = app_process::get_foreground_exe_name() {
-        return Some(fg);
+    match app_process::get_foreground_focus() {
+        app_process::FocusResult::App(fg) => return Some(fg),
+        app_process::FocusResult::Desktop => return Some("__desktop__".to_string()),
+        app_process::FocusResult::Unavailable => {}
     }
     let config = config?;
     let running = app_process::running_process_names();

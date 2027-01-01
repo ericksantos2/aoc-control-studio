@@ -2,12 +2,14 @@
 
 //! Detecção de aplicativos para a automação de perfis no Linux.
 //!
+//! - **Wayfire (Wayland):** consulta o socket IPC (`WAYFIRE_SOCKET`) via
+//!   `window-rules/get-focused-view` e valida se a janela está visível no
+//!   workspace atual. Isso detecta corretamente janelas Wayland nativas,
+//!   janelas XWayland e workspaces vazios.
 //! - **X11 / XWayland:** a janela em foco é obtida via `_NET_ACTIVE_WINDOW` e o
-//!   processo via `_NET_WM_PID`. Isso cobre jogos Steam/Proton/Wine, que rodam
-//!   em XWayland mesmo em sessões Wayland.
-//! - **Wayland nativo:** não existe API padrão para descobrir a janela em foco,
-//!   então o chamador pode recorrer a [`running_process_names`] para verificar se
-//!   algum executável vinculado está em execução.
+//!   processo via `_NET_WM_PID`. Isso cobre sessões X11 e jogos Steam/Proton/Wine.
+//! - **Wayland nativo (outros compositores):** quando não há API de foco
+//!   disponível, o chamador pode recorrer a [`running_process_names`].
 //!
 //! Para processos Wine/Proton o nome considerado é o do executável Windows
 //! (ex.: `cs2.exe`), extraído de `argv[0]` (`C:\...\cs2.exe`).
@@ -15,11 +17,26 @@
 use crate::ddc::RunningAppInfo;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, Window};
 use x11rb::rust_connection::RustConnection;
+
+/// Resultado da consulta de foco ao compositor/WM no Linux.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusResult {
+    /// Janela em foco identificada pelo nome do executável (ou `app-id`).
+    App(String),
+    /// Compositor respondeu que não há janela em foco (desktop / workspace vazio).
+    Desktop,
+    /// Nenhum método de consulta de foco disponível para o compositor atual.
+    Unavailable,
+}
 
 /// Nomes do próprio aplicativo (ignorados pela automação)
 pub const SELF_NAMES: &[&str] = &[
@@ -186,6 +203,144 @@ fn with_x11<R>(f: impl Fn(&X11) -> Result<R, ()>) -> Option<R> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Wayfire IPC (Wayland)
+// ---------------------------------------------------------------------------
+
+fn find_wayfire_socket() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("WAYFIRE_SOCKET") {
+        let p = PathBuf::from(path);
+        if !p.as_os_str().is_empty() && p.exists() {
+            return Some(p);
+        }
+    }
+
+    let runtime_dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    if let Some(wl) = std::env::var_os("WAYLAND_DISPLAY") {
+        let candidate = runtime_dir.join(format!("wayfire-{}-.socket", wl.to_string_lossy()));
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+
+    let rd = fs::read_dir(&runtime_dir).ok()?;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with("wayfire-") && name_str.ends_with(".socket") {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+fn wayfire_ipc_request(stream: &mut UnixStream, method: &str) -> Option<serde_json::Value> {
+    let payload = serde_json::json!({ "method": method }).to_string();
+    let payload_bytes = payload.as_bytes();
+    let len_bytes = (payload_bytes.len() as u32).to_le_bytes();
+    stream.write_all(&len_bytes).ok()?;
+    stream.write_all(payload_bytes).ok()?;
+    stream.flush().ok()?;
+
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).ok()?;
+    let resp_len = u32::from_le_bytes(header) as usize;
+    if resp_len == 0 || resp_len > 4 * 1024 * 1024 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; resp_len];
+    stream.read_exact(&mut buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+fn wayfire_view_on_current_workspace(stream: &mut UnixStream, info: &serde_json::Value) -> bool {
+    let Some(geom) = info.get("geometry") else {
+        return true;
+    };
+    let (Some(vx), Some(vy), Some(vw), Some(vh)) = (
+        geom.get("x").and_then(|v| v.as_f64()),
+        geom.get("y").and_then(|v| v.as_f64()),
+        geom.get("width").and_then(|v| v.as_f64()),
+        geom.get("height").and_then(|v| v.as_f64()),
+    ) else {
+        return true;
+    };
+    let Some(output_id) = info.get("output-id").and_then(|v| v.as_i64()) else {
+        return true;
+    };
+
+    let Some(outputs) = wayfire_ipc_request(stream, "window-rules/list-outputs") else {
+        return true;
+    };
+    let Some(outputs_arr) = outputs.as_array() else {
+        return true;
+    };
+    let Some(output) = outputs_arr
+        .iter()
+        .find(|o| o.get("id").and_then(|v| v.as_i64()) == Some(output_id))
+    else {
+        return true;
+    };
+    let Some(out_geom) = output.get("geometry") else {
+        return true;
+    };
+    let (Some(ow), Some(oh)) = (
+        out_geom.get("width").and_then(|v| v.as_f64()),
+        out_geom.get("height").and_then(|v| v.as_f64()),
+    ) else {
+        return true;
+    };
+
+    // No Wayfire, a geometria da view é relativa ao workspace atual do output:
+    // views fora de [0, ow) x [0, oh) pertencem a outro workspace.
+    vx + vw > 0.0 && vx < ow && vy + vh > 0.0 && vy < oh
+}
+
+fn wayfire_focused_view() -> Option<FocusResult> {
+    let sock_path = find_wayfire_socket()?;
+    let mut stream = UnixStream::connect(sock_path).ok()?;
+    let timeout = Some(Duration::from_millis(250));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
+    let resp = wayfire_ipc_request(&mut stream, "window-rules/get-focused-view")?;
+    if resp.get("result").and_then(|v| v.as_str()) != Some("ok") {
+        return None;
+    }
+
+    let Some(info) = resp.get("info").filter(|v| v.is_object()) else {
+        return Some(FocusResult::Desktop);
+    };
+
+    let mapped = info.get("mapped").and_then(|v| v.as_bool()).unwrap_or(false);
+    let minimized = info.get("minimized").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !mapped || minimized {
+        return Some(FocusResult::Desktop);
+    }
+
+    if !wayfire_view_on_current_workspace(&mut stream, info) {
+        return Some(FocusResult::Desktop);
+    }
+
+    if let Some(pid) = info.get("pid").and_then(|v| v.as_i64()).filter(|&p| p > 0) {
+        if let Some(exe) = process_name(pid as u32) {
+            return Some(FocusResult::App(exe));
+        }
+    }
+
+    if let Some(app_id) = info
+        .get("app-id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "nil")
+    {
+        return Some(FocusResult::App(app_id.to_lowercase()));
+    }
+
+    Some(FocusResult::Desktop)
+}
+
 /// Nome do executável da janela X11/XWayland em foco. Retorna `None` quando o foco
 /// está em uma janela Wayland nativa (ou não há servidor X disponível).
 pub fn get_foreground_exe_name() -> Option<String> {
@@ -201,6 +356,21 @@ pub fn get_foreground_exe_name() -> Option<String> {
         Ok(x.window_pid(active).and_then(process_name))
     })
     .flatten()
+}
+
+/// Consulta a janela atualmente em foco no Linux.
+///
+/// Prioriza o IPC do Wayfire quando disponível (suporta Wayland nativo, XWayland
+/// e troca de workspaces). Caso contrário, usa X11/XWayland (`_NET_ACTIVE_WINDOW`).
+pub fn get_foreground_focus() -> FocusResult {
+    if let Some(result) = wayfire_focused_view() {
+        return result;
+    }
+
+    match get_foreground_exe_name() {
+        Some(exe) => FocusResult::App(exe),
+        None => FocusResult::Unavailable,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -320,4 +490,19 @@ pub fn list_running_apps() -> Vec<RunningAppInfo> {
 
     apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     apps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wayfire_live_focus_when_socket_present() {
+        if find_wayfire_socket().is_none() {
+            return;
+        }
+        let res = wayfire_focused_view();
+        assert!(res.is_some(), "Wayfire IPC deve responder quando o socket existe");
+        println!("Wayfire focus result: {:?}", res);
+    }
 }
