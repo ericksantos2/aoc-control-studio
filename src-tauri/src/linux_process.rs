@@ -51,6 +51,103 @@ const WINE_IGNORE: &[&str] = &[
     "winemenubuilder.exe", "wineboot.exe", "cmd.exe", "steamwebhelper.exe", "crashpad_handler.exe",
 ];
 
+/// Wrappers/processos auxiliares que ficam entre o gamescope e o executável real do jogo
+const GAMESCOPE_IGNORE: &[&str] = &[
+    "gamescope", "gamescope-wl", "gamescopereaper", "reaper", "steam-launch-wrapper",
+    "steam-runtime-supervisor", "steam-runtime-launch-client", "_v2-entry-point",
+    "srt-bwrap", "bwrap", "pv-adverb", "pressure-vessel", "mangoapp", "mangohud",
+    "xwayland", "sh", "bash", "dash", "env", "wine", "wine64", "wine-preloader",
+    "wine64-preloader", "proton", "python", "python3", "cs2.sh", "steam",
+    "steamwebhelper", "gameoverlayui", "crashhandler",
+];
+
+/// Extrai o PPID de uma linha `/proc/<pid>/stat`.
+fn parse_ppid_from_stat(stat: &str) -> Option<u32> {
+    let close_paren = stat.rfind(')')?;
+    let after = stat.get(close_paren + 2..)?;
+    // Campos após ") ": state ppid ...
+    let mut parts = after.split_whitespace();
+    let _state = parts.next()?;
+    parts.next()?.parse::<u32>().ok()
+}
+
+fn process_ppid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    parse_ppid_from_stat(&stat)
+}
+
+fn is_ignored_gamescope_child(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    let norm = normalize(&lower);
+    lower.is_empty()
+        || lower.ends_with(".sh")
+        || SELF_NAMES.contains(&lower.as_str())
+        || WINE_IGNORE.contains(&lower.as_str())
+        || GAMESCOPE_IGNORE.contains(&lower.as_str())
+        || GAMESCOPE_IGNORE.contains(&norm.as_str())
+        || lower.starts_with("srt-")
+        || lower.starts_with("pv-")
+        || lower.starts_with("steam-runtime")
+        || lower.starts_with("pressure-vessel")
+}
+
+/// Quando a janela em foco é `gamescope`, percorre a árvore de processos filhos
+/// em `/proc` para encontrar o executável real do jogo (ex.: `cs2`, `cs2.exe`).
+fn resolve_gamescope_game(gamescope_pid: u32) -> Option<String> {
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    for pid in user_pids() {
+        if let Some(ppid) = process_ppid(pid) {
+            children_map.entry(ppid).or_default().push(pid);
+        }
+    }
+
+    // BFS a partir do PID do gamescope guardando profundidade (o jogo real fica nas folhas)
+    let mut queue: std::collections::VecDeque<(u32, usize)> = std::collections::VecDeque::new();
+    let mut visited: HashSet<u32> = HashSet::new();
+    queue.push_back((gamescope_pid, 0));
+    visited.insert(gamescope_pid);
+
+    let mut best_exe: Option<(usize, String)> = None;
+    let mut best_native: Option<(usize, String)> = None;
+
+    while let Some((pid, depth)) = queue.pop_front() {
+        if depth > 0 {
+            if let Some(name) = process_name(pid) {
+                if !is_ignored_gamescope_child(&name) {
+                    if name.ends_with(".exe") {
+                        if best_exe.as_ref().map_or(true, |(d, _)| depth >= *d) {
+                            best_exe = Some((depth, name));
+                        }
+                    } else if best_native.as_ref().map_or(true, |(d, _)| depth >= *d) {
+                        best_native = Some((depth, name));
+                    }
+                }
+            }
+        }
+
+        if let Some(kids) = children_map.get(&pid) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back((kid, depth + 1));
+                }
+            }
+        }
+    }
+
+    best_exe.or(best_native).map(|(_, name)| name)
+}
+
+/// Resolve o nome do executável de um PID, descendo para o processo do jogo caso seja `gamescope`.
+fn resolve_focus_exe_for_pid(pid: u32) -> Option<String> {
+    let exe = process_name(pid)?;
+    if normalize(&exe) == "gamescope" || exe.starts_with("gamescope") {
+        if let Some(game) = resolve_gamescope_game(pid) {
+            return Some(game);
+        }
+    }
+    Some(exe)
+}
+
 /// Normaliza um nome de executável para comparação (minúsculas, sem `.exe`).
 pub fn normalize(name: &str) -> String {
     let lower = name.trim().to_lowercase();
@@ -324,7 +421,7 @@ fn wayfire_focused_view() -> Option<FocusResult> {
     }
 
     if let Some(pid) = info.get("pid").and_then(|v| v.as_i64()).filter(|&p| p > 0) {
-        if let Some(exe) = process_name(pid as u32) {
+        if let Some(exe) = resolve_focus_exe_for_pid(pid as u32) {
             return Some(FocusResult::App(exe));
         }
     }
@@ -353,7 +450,7 @@ pub fn get_foreground_exe_name() -> Option<String> {
         if active == 0 {
             return Ok(None);
         }
-        Ok(x.window_pid(active).and_then(process_name))
+        Ok(x.window_pid(active).and_then(resolve_focus_exe_for_pid))
     })
     .flatten()
 }
@@ -495,6 +592,17 @@ pub fn list_running_apps() -> Vec<RunningAppInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_ppid_from_stat() {
+        assert_eq!(parse_ppid_from_stat("1234 (cs2) S 1000 1000 1000"), Some(1000));
+        assert_eq!(parse_ppid_from_stat("55 (my (weird) proc) R 42 42 42"), Some(42));
+        assert!(is_ignored_gamescope_child("srt-bwrap"));
+        assert!(is_ignored_gamescope_child("mangoapp"));
+        assert!(is_ignored_gamescope_child("cs2.sh"));
+        assert!(!is_ignored_gamescope_child("cs2"));
+        assert!(!is_ignored_gamescope_child("cs2.exe"));
+    }
 
     #[test]
     fn test_wayfire_live_focus_when_socket_present() {
