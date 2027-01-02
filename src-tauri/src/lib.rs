@@ -1850,6 +1850,10 @@ pub fn run() {
             // Rótulos iniciais; o frontend os substitui pelo idioma ativo via set_tray_labels
             let menu = build_tray_menu(app, "Abrir AOC Control Studio", "Sair")?;
 
+            let start_minimized = std::env::args()
+                .any(|a| a == "--minimized" || a == "--hidden" || a == "--tray");
+            let mut tray_created = false;
+
             if let Some(icon) = app.default_window_icon().cloned() {
                 let _tray = tauri::tray::TrayIconBuilder::with_id(TRAY_ID)
                     .icon(icon)
@@ -1891,6 +1895,15 @@ pub fn run() {
                         }
                     })
                     .build(app)?;
+                tray_created = true;
+            }
+
+            if !(start_minimized && tray_created) {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
             }
 
             Ok(())
