@@ -162,25 +162,59 @@ fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// Nome principal de um processo (minúsculas).
-fn process_name(pid: u32) -> Option<String> {
-    let cmdline = fs::read(format!("/proc/{}/cmdline", pid)).ok()?;
-    let argv0_raw = cmdline.split(|&b| b == 0).next().unwrap_or_default();
-    let mut argv0 = String::from_utf8_lossy(argv0_raw).to_string();
-    // Electron/Chromium reescrevem argv como uma única string separada por espaços
-    if argv0.starts_with('/') {
-        if let Some((first, _)) = argv0.split_once(' ') {
-            argv0 = first.to_string();
+/// Extrai o nome do executável a partir de `argv[0]`, preservando caminhos com
+/// espaços (ex.: `/mnt/Windows/Program Files (x86)/.../cs2`) e ainda lidando com
+/// Electron/Chromium quando reescrevem `argv[0]` como uma string com flags.
+fn extract_exe_name(argv0: &str, comm: Option<&str>) -> Option<String> {
+    let trimmed = argv0.trim();
+    if trimmed.is_empty() {
+        return comm.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    }
+
+    let mut candidate = trimmed;
+    if candidate.starts_with('/') && candidate.contains(' ') {
+        let full_base = basename(candidate).to_lowercase();
+        let path_exists = std::path::Path::new(candidate).exists();
+        let looks_like_rewritten_cmdline =
+            candidate.contains(" -") || full_base.contains(' ');
+        // Só corta no primeiro espaço se NÃO for um arquivo real e parecer cmdline reescrita
+        // (ex.: "/opt/discord/Discord --type=renderer"), nunca para caminhos tipo
+        // "/mnt/Windows/Program Files (x86)/.../cs2".
+        if !path_exists && looks_like_rewritten_cmdline {
+            // Para Electron/Chromium o nome antes do espaço (ex.: "discord") costuma bater
+            // com /proc/<pid>/comm ou o segmento final tem espaço/flags.
+            if let Some((first, _)) = candidate.split_once(' ') {
+                let first_base = basename(first).to_lowercase();
+                let comm_lower = comm.map(|s| s.trim().to_lowercase());
+                if full_base.contains(' ')
+                    || candidate.contains(" --")
+                    || comm_lower.as_deref() == Some(first_base.as_str())
+                {
+                    candidate = first;
+                }
+            }
         }
     }
-    let name = basename(argv0.trim()).trim().to_lowercase();
+
+    let name = basename(candidate).trim().to_lowercase();
     if !name.is_empty() {
         return Some(name);
     }
+    comm.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())
+}
+
+/// Nome principal de um processo (minúsculas).
+fn process_name(pid: u32) -> Option<String> {
+    let comm = process_comm(pid);
+    if let Ok(cmdline) = fs::read(format!("/proc/{}/cmdline", pid)) {
+        let argv0_raw = cmdline.split(|&b| b == 0).next().unwrap_or_default();
+        let argv0 = String::from_utf8_lossy(argv0_raw);
+        if let Some(name) = extract_exe_name(&argv0, comm.as_deref()) {
+            return Some(name);
+        }
+    }
     // Fallback: comm (limitado a 15 caracteres)
-    let comm = fs::read_to_string(format!("/proc/{}/comm", pid)).ok()?;
-    let comm = comm.trim().to_lowercase();
-    if comm.is_empty() { None } else { Some(comm) }
+    comm
 }
 
 fn process_comm(pid: u32) -> Option<String> {
@@ -592,6 +626,41 @@ pub fn list_running_apps() -> Vec<RunningAppInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_extract_exe_name_paths_with_spaces() {
+        assert_eq!(
+            extract_exe_name(
+                "/mnt/Windows/Program Files (x86)/Steam/steamapps/common/Counter-Strike Global Offensive/game/bin/linuxsteamrt64/cs2",
+                Some("cs2")
+            ),
+            Some("cs2".to_string())
+        );
+        // Mesmo em caminho dentro de container (que não existe no host)
+        assert_eq!(
+            extract_exe_name(
+                "/fake/Program Files (x86)/My Game/bin/mygame",
+                Some("mygame")
+            ),
+            Some("mygame".to_string())
+        );
+        // Electron/Chromium com argv[0] reescrito contendo flags
+        assert_eq!(
+            extract_exe_name(
+                "/opt/discord/Discord --type=renderer --enable-features=Foo",
+                Some("discord")
+            ),
+            Some("discord".to_string())
+        );
+        // Wine/Proton
+        assert_eq!(
+            extract_exe_name(
+                "C:\\Program Files (x86)\\Steam\\cs2.exe",
+                Some("cs2.exe")
+            ),
+            Some("cs2.exe".to_string())
+        );
+    }
 
     #[test]
     fn test_parse_ppid_from_stat() {
